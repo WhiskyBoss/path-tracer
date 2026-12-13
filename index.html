@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>蒙地卡羅路徑追蹤 — Cornell Box 漸進渲染</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--tx:#e6edf3;--mut:#9aa7b4;--acc:#58a6ff;--acc2:#f0883e}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font-family:system-ui,-apple-system,"Segoe UI","Microsoft JhengHei",sans-serif;line-height:1.55}
+main{max-width:980px;margin:0 auto;padding:16px 14px 40px}
+h1{font-size:1.45rem;margin:.2em 0 .1em}
+.sub{color:var(--mut);margin:.1em 0 1em;font-size:.95rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin:12px 0}
+canvas#view{width:100%;aspect-ratio:4/3;display:block;background:#05070a;border:1px solid var(--line);border-radius:8px;touch-action:none;cursor:grab}
+canvas#view:active{cursor:grabbing}
+.grid{display:grid;grid-template-columns:1fr;gap:10px 18px}
+@media(min-width:640px){.grid{grid-template-columns:1fr 1fr}}
+label{display:block;font-size:.9rem;color:var(--mut)}
+label b{color:var(--tx);font-weight:600}
+input[type=range]{width:100%;accent-color:var(--acc)}
+select,button{background:#0d1117;color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:.95rem;width:100%}
+button{cursor:pointer;background:#1c2733}
+button:hover{border-color:var(--acc)}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+.row>*{flex:1 1 140px}
+.chk{display:flex;align-items:center;gap:8px;color:var(--tx);font-size:.95rem;padding:6px 0}
+.chk input{width:18px;height:18px;accent-color:var(--acc)}
+.stats{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+@media(min-width:640px){.stats{grid-template-columns:repeat(4,1fr)}}
+.stat{background:#0d1117;border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.stat .k{font-size:.78rem;color:var(--mut)}
+.stat .v{font-size:1.15rem;font-variant-numeric:tabular-nums}
+h2{font-size:1.1rem;margin:.2em 0 .5em}
+p,li{font-size:.93rem}
+.mut{color:var(--mut)}
+code{background:#0d1117;border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:.88em}
+footer{color:var(--mut);font-size:.82rem;border-top:1px solid var(--line);margin-top:20px;padding-top:12px}
+</style>
+</head>
+<body>
+<main>
+<h1>蒙地卡羅路徑追蹤</h1>
+<p class="sub">Cornell-box 風格場景：紅綠牆、天花板面積光、漫反射／金屬／玻璃三種材質。每個像素隨機追蹤許多條光路徑並漸進累積平均——雜訊會隨樣本數增加而消失，這正是蒙地卡羅積分的樣子。拖曳畫面可微調視角（會重新累積）。</p>
+
+<div class="card">
+<canvas id="view" width="640" height="480" aria-label="路徑追蹤渲染畫面"></canvas>
+<div class="stats" style="margin-top:10px">
+<div class="stat"><div class="k">每像素樣本數 SPP</div><div class="v" id="stSpp">0</div></div>
+<div class="stat"><div class="k">已追蹤路徑總數</div><div class="v" id="stRays">0</div></div>
+<div class="stat"><div class="k">路徑 / 秒</div><div class="v" id="stRate">–</div></div>
+<div class="stat"><div class="k">內部解析度</div><div class="v" id="stRes">–</div></div>
+</div>
+<p class="mut" id="status" style="margin:.6em 0 0"></p>
+</div>
+
+<div class="card">
+<h2>控制（變更參數會重置累積）</h2>
+<div class="grid">
+<label><b>解析度倍率</b> <span id="vScale"></span>
+<input type="range" id="rngScale" min="0.15" max="0.8" step="0.05" value="0.25"></label>
+<label><b>最大彈跳次數</b> <span id="vBounces"></span>
+<input type="range" id="rngBounces" min="1" max="16" step="1" value="8"></label>
+<label><b>玻璃折射率 IOR</b> <span id="vIor"></span>
+<input type="range" id="rngIor" min="1.05" max="2.4" step="0.01" value="1.5"></label>
+<label><b>金屬粗糙度（fuzz）</b> <span id="vFuzz"></span>
+<input type="range" id="rngFuzz" min="0" max="0.6" step="0.02" value="0.08"></label>
+<label><b>面積光大小</b> <span id="vLightSize"></span>
+<input type="range" id="rngLightSize" min="0.08" max="0.45" step="0.01" value="0.3"></label>
+<label><b>光源強度</b> <span id="vLightI"></span>
+<input type="range" id="rngLightI" min="1" max="30" step="0.5" value="12"></label>
+<label><b>Gamma 校正</b> <span id="vGamma"></span>
+<input type="range" id="rngGamma" min="1" max="3" step="0.1" value="2.2"></label>
+</div>
+<div class="row" style="margin-top:6px">
+<label class="chk"><input type="checkbox" id="chkRR" checked> 俄羅斯輪盤終止</label>
+</div>
+<div class="row">
+<button id="btnReset" type="button">重置累積</button>
+<button id="btnPause" type="button">暫停</button>
+</div>
+</div>
+
+<div class="card">
+<h2>原理</h2>
+<ul>
+<li><b>路徑追蹤</b>：從相機射出光線，命中表面後依材質隨機選一個新方向繼續彈跳，沿途乘上材質反照率，直到打中光源或被終止；大量路徑取平均即得到渲染方程式的蒙地卡羅估計。</li>
+<li><b>漫反射</b>：用餘弦加權半球取樣（方向偏向法線），取樣機率密度與 BRDF 的餘弦項恰好抵消，權重只剩反照率。</li>
+<li><b>金屬</b>：鏡面反射方向加上 fuzz 隨機擾動，fuzz 越大反射越模糊。</li>
+<li><b>玻璃</b>：依 Snell 定律折射，並用 Schlick 近似算 Fresnel 反射機率，隨機決定反射或折射；全內反射時強制反射。</li>
+<li><b>面積光與軟陰影</b>：漫反射命中時額外朝光源面積隨機取一點做「下一個事件估計」（next-event estimation），陰影邊界因此自然柔和，也大幅降低雜訊。</li>
+<li><b>俄羅斯輪盤</b>：彈跳數次後以存活機率隨機終止路徑，存活者權重除以存活機率補償，期望值不變（無偏）但省下無貢獻的追蹤。</li>
+<li><b>Gamma 校正</b>：累積的是線性輻射量，顯示前取 <code>1/γ</code> 次方，暗部才不會一片死黑。</li>
+</ul>
+<h2>誠實標示的簡化與近似</h2>
+<ul>
+<li>下一個事件估計只用在漫反射表面；金屬／玻璃路徑靠直接打中光源發光面計入，這是常見但簡化的混合策略。</li>
+<li>金屬的 fuzz 擾動是經驗近似，<b>不是</b>物理正確的微表面 GGX 模型；Fresnel 用 Schlick 近似而非完整公式。</li>
+<li>沒有材質貼圖、體積散射、次表面散射或光譜渲染；牆面與方塊皆為理想漫反射。</li>
+<li>為求即時互動，內部解析度刻意偏低；低 SPP 時的雜訊與偶發亮點（fireflies）是蒙地卡羅估計的真實樣貌，不是故障。</li>
+<li>隨機數來自 <code>Math.random</code>（非種子化），每次重置的雜訊圖案都不同；測試則使用固定種子以便驗證。</li>
+</ul>
+</div>
+
+<footer>免責聲明：本頁為教育與資訊用途的互動示範，所有渲染皆在本機瀏覽器以 JavaScript 計算，未使用任何外部資源。材質與光照模型含文中標示的近似，效能數字依裝置而異。內容僅供學習參考，不構成任何專業建議。</footer>
+</main>
+
+<script>
+"use strict";
+/* ================= 向量 ================= */
+const V={
+ add:(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]],
+ sub:(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],
+ scale:(a,s)=>[a[0]*s,a[1]*s,a[2]*s],
+ mul:(a,b)=>[a[0]*b[0],a[1]*b[1],a[2]*b[2]],
+ dot:(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],
+ cross:(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],
+ len:a=>Math.hypot(a[0],a[1],a[2]),
+ norm:a=>{const l=Math.hypot(a[0],a[1],a[2])||1;return[a[0]/l,a[1]/l,a[2]/l];}
+};
+const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+function mulberry32(seed){
+ let a=seed>>>0;
+ return function(){
+  a|=0;a=a+0x6D2B79F5|0;
+  let t=Math.imul(a^a>>>15,1|a);
+  t=t+Math.imul(t^t>>>7,61|t)^t;
+  return((t^t>>>14)>>>0)/4294967296;
+ };
+}
+
+/* ================= 光學 ================= */
+function reflect(v,n){return V.sub(v,V.scale(n,2*V.dot(v,n)));}
+function refract(uv,n,eta){ /* Snell 定律；uv 為單位入射方向，eta=n1/n2 */
+ const cosTheta=Math.min(V.dot(V.scale(uv,-1),n),1);
+ const rPerp=V.scale(V.add(uv,V.scale(n,cosTheta)),eta);
+ const rPar=V.scale(n,-Math.sqrt(Math.abs(1-V.dot(rPerp,rPerp))));
+ return V.add(rPerp,rPar);
+}
+function schlick(cosTheta,refIdx){ /* Fresnel 的 Schlick 近似 */
+ let r0=(1-refIdx)/(1+refIdx);r0=r0*r0;
+ return r0+(1-r0)*Math.pow(1-cosTheta,5);
+}
+function cosineSample(normal,u1,u2){ /* 餘弦加權半球方向（pdf = cosθ/π） */
+ const r=Math.sqrt(u1),phi=2*Math.PI*u2;
+ const x=r*Math.cos(phi),y=r*Math.sin(phi),z=Math.sqrt(Math.max(0,1-u1));
+ const w=V.norm(normal);
+ const a=Math.abs(w[0])>0.9?[0,1,0]:[1,0,0];
+ const u=V.norm(V.cross(a,w));
+ const v=V.cross(w,u);
+ return V.norm(V.add(V.add(V.scale(u,x),V.scale(v,y)),V.scale(w,z)));
+}
+function randomInUnitSphere(rng){
+ for(let i=0;i<64;i++){
+  const p=[rng()*2-1,rng()*2-1,rng()*2-1];
+  if(V.dot(p,p)<1)return p;
+ }
+ return[0,0,0];
+}
+function gammaCorrect(c,gamma){
+ gamma=gamma||2.2;
+ return[0,1,2].map(i=>Math.pow(clamp(c[i],0,1),1/gamma));
+}
+
+/* ================= 交點 ================= */
+function intersectSphere(ro,rd,center,radius){
+ const oc=V.sub(ro,center);
+ const a=V.dot(rd,rd),halfB=V.dot(oc,rd),c=V.dot(oc,oc)-radius*radius;
+ const disc=halfB*halfB-a*c;
+ if(disc<0)return null;
+ const sq=Math.sqrt(disc);
+ let t=(-halfB-sq)/a;
+ if(t<1e-4){t=(-halfB+sq)/a;if(t<1e-4)return null;}
+ const point=V.add(ro,V.scale(rd,t));
+ const outward=V.scale(V.sub(point,center),1/radius);
+ const frontFace=V.dot(rd,outward)<0;
+ return{t,point,normal:frontFace?outward:V.scale(outward,-1),frontFace};
+}
+function intersectPlane(ro,rd,point,normal){
+ const denom=V.dot(rd,normal);
+ if(Math.abs(denom)<1e-9)return null;
+ const t=V.dot(V.sub(point,ro),normal)/denom;
+ if(t<1e-4)return null;
+ return{t,point:V.add(ro,V.scale(rd,t)),
+  normal:denom<0?normal:V.scale(normal,-1),frontFace:denom<0};
+}
+function intersectQuad(ro,rd,corner,u,v){ /* corner + s*u + t*v, s,t ∈ [0,1] */
+ const n=V.cross(u,v);
+ const denom=V.dot(rd,n);
+ if(Math.abs(denom)<1e-12)return null;
+ const w=V.sub(ro,corner);
+ const t=-V.dot(w,n)/denom;
+ if(t<1e-4)return null;
+ const p=V.add(ro,V.scale(rd,t));
+ const planar=V.sub(p,corner);
+ const uu=V.dot(u,u),uv=V.dot(u,v),vv=V.dot(v,v);
+ const pu=V.dot(planar,u),pv=V.dot(planar,v);
+ const det=uv*uv-uu*vv;
+ if(Math.abs(det)<1e-12)return null;
+ const s=(uv*pv-vv*pu)/det;
+ const tt=(uv*pu-uu*pv)/det;
+ if(s<0||s>1||tt<0||tt>1)return null;
+ const normal=V.norm(n);
+ const frontFace=V.dot(rd,normal)<0;
+ return{t,point:p,normal:frontFace?normal:V.scale(normal,-1),frontFace,s,tq:tt};
+}
+function intersectAABB(ro,rd,min,max){
+ let tmin=-Infinity,tmax=Infinity,axis=-1,sign=0;
+ for(let i=0;i<3;i++){
+  if(Math.abs(rd[i])<1e-12){
+   if(ro[i]<min[i]||ro[i]>max[i])return null;
+   continue;
+  }
+  let t0=(min[i]-ro[i])/rd[i],t1=(max[i]-ro[i])/rd[i],s=-1;
+  if(t0>t1){const tmp=t0;t0=t1;t1=tmp;s=1;}
+  if(t0>tmin){tmin=t0;axis=i;sign=s;}
+  if(t1<tmax)tmax=t1;
+  if(tmin>tmax)return null;
+ }
+ if(tmax<1e-4)return null;
+ const inside=tmin<1e-4;
+ const t=inside?tmax:tmin;
+ const point=V.add(ro,V.scale(rd,t));
+ /* 法線：由命中點最接近的面推得（內部命中時同理） */
+ let bestAxis=0,bestDist=Infinity,bestSign=1;
+ for(let i=0;i<3;i++){
+  const dMin=Math.abs(point[i]-min[i]),dMax=Math.abs(point[i]-max[i]);
+  if(dMin<bestDist){bestDist=dMin;bestAxis=i;bestSign=-1;}
+  if(dMax<bestDist){bestDist=dMax;bestAxis=i;bestSign=1;}
+ }
+ const outward=[0,0,0];outward[bestAxis]=bestSign;
+ const frontFace=V.dot(rd,outward)<0;
+ return{t,point,normal:frontFace?outward:V.scale(outward,-1),frontFace};
+}
+function intersectObject(ro,rd,obj){
+ let hit=null;
+ if(obj.kind==="sphere")hit=intersectSphere(ro,rd,obj.center,obj.radius);
+ else if(obj.kind==="quad")hit=intersectQuad(ro,rd,obj.corner,obj.u,obj.v);
+ else if(obj.kind==="box")hit=intersectAABB(ro,rd,obj.min,obj.max);
+ if(hit)hit.material=obj.material;
+ return hit;
+}
+function intersectScene(ro,rd,scene){
+ let best=null;
+ for(const obj of scene.objects){
+  const hit=intersectObject(ro,rd,obj);
+  if(hit&&(!best||hit.t<best.t))best=hit;
+ }
+ return best;
+}
+
+/* ================= 場景 ================= */
+function createCornellScene(opts){
+ opts=opts||{};
+ const ior=opts.ior!==undefined?opts.ior:1.5;
+ const fuzz=opts.fuzz!==undefined?opts.fuzz:0.08;
+ const lightSize=opts.lightSize!==undefined?opts.lightSize:0.3;
+ const lightI=opts.lightIntensity!==undefined?opts.lightIntensity:12;
+ const white={type:"diffuse",albedo:[0.73,0.73,0.73]};
+ const red={type:"diffuse",albedo:[0.65,0.08,0.08]};
+ const green={type:"diffuse",albedo:[0.12,0.55,0.15]};
+ const lightMat={type:"light",albedo:[0,0,0],emission:[lightI,lightI,lightI*0.95]};
+ const half=lightSize/2;
+ const light={
+  corner:[0.5-half,0.999,0.5-half],u:[lightSize,0,0],v:[0,0,lightSize],
+  area:lightSize*lightSize,material:lightMat
+ };
+ const objects=[
+  {kind:"quad",corner:[0,0,0],u:[1,0,0],v:[0,0,1],material:white},          /* 地板 */
+  {kind:"quad",corner:[0,1,0],u:[0,0,1],v:[1,0,0],material:white},          /* 天花板 */
+  {kind:"quad",corner:[0,0,1],u:[1,0,0],v:[0,1,0],material:white},          /* 後牆 */
+  /* 相機沿 +z 看入盒內，世界 +x 位於畫面左側，故 x=1 牆為紅、x=0 牆為綠 */
+  {kind:"quad",corner:[0,0,0],u:[0,0,1],v:[0,1,0],material:green},
+  {kind:"quad",corner:[1,0,0],u:[0,1,0],v:[0,0,1],material:red},
+  {kind:"quad",corner:light.corner,u:light.u,v:light.v,material:lightMat},  /* 面積光 */
+  {kind:"box",min:[0.10,0,0.12],max:[0.33,0.44,0.35],
+   material:{type:"diffuse",albedo:[0.80,0.75,0.65]}},
+  {kind:"sphere",center:[0.70,0.20,0.38],radius:0.20,
+   material:{type:"metal",albedo:[0.85,0.85,0.88],fuzz}},
+  {kind:"sphere",center:[0.48,0.17,0.68],radius:0.17,
+   material:{type:"glass",albedo:[1,1,1],ior}},
+  {kind:"sphere",center:[0.78,0.68,0.72],radius:0.14,
+   material:{type:"diffuse",albedo:[0.85,0.55,0.20]}}
+ ];
+ return{objects,light,background:[0,0,0]};
+}
+function createTrivialScene(emission){ /* 整面發光牆：每條路徑輻射量恆定（收斂測試用） */
+ const mat={type:"light",albedo:[0,0,0],emission:emission||[2,1.5,1]};
+ return{
+  objects:[{kind:"quad",corner:[-10,-10,5],u:[20,0,0],v:[0,20,0],material:mat}],
+  light:null,background:[0,0,0]
+ };
+}
+
+/* ================= 路徑追蹤 ================= */
+function sampleLightDirect(point,normal,albedo,scene,rng){
+ if(!scene.light)return[0,0,0];
+ const L=scene.light;
+ const lp=V.add(V.add(L.corner,V.scale(L.u,rng())),V.scale(L.v,rng()));
+ const toLight=V.sub(lp,point);
+ const dist=V.len(toLight);
+ const wi=V.scale(toLight,1/dist);
+ const cosSurface=V.dot(normal,wi);
+ if(cosSurface<=0)return[0,0,0];
+ const lightNormal=V.norm(V.cross(L.u,L.v)); /* 朝下（指向房間）或朝上，取絕對值 */
+ const cosLight=Math.abs(V.dot(V.scale(wi,-1),lightNormal));
+ if(cosLight<=0)return[0,0,0];
+ const shadowHit=intersectScene(V.add(point,V.scale(normal,1e-4)),wi,scene);
+ if(shadowHit&&shadowHit.t<dist-1e-3)return[0,0,0]; /* 被遮擋 → 軟陰影 */
+ const g=cosSurface*cosLight*L.area/(dist*dist);
+ const e=L.material.emission;
+ return[albedo[0]/Math.PI*e[0]*g,albedo[1]/Math.PI*e[1]*g,albedo[2]/Math.PI*e[2]*g];
+}
+function tracePath(ro,rd,scene,rng,opts){
+ opts=opts||{};
+ const maxBounces=opts.maxBounces!==undefined?opts.maxBounces:8;
+ const useRR=opts.russianRoulette!==false;
+ let throughput=[1,1,1],radiance=[0,0,0];
+ let origin=ro,dir=V.norm(rd);
+ let specularPath=true,bounces=0,terminatedByRR=false;
+ for(let bounce=0;bounce<maxBounces;bounce++){
+  bounces=bounce+1;
+  const hit=intersectScene(origin,dir,scene);
+  if(!hit){
+   radiance=V.add(radiance,V.mul(throughput,scene.background||[0,0,0]));
+   break;
+  }
+  const mat=hit.material;
+  if(mat.type==="light"){
+   if(specularPath)radiance=V.add(radiance,V.mul(throughput,mat.emission));
+   break;
+  }
+  if(mat.type==="diffuse"){
+   const direct=sampleLightDirect(hit.point,hit.normal,mat.albedo,scene,rng);
+   radiance=V.add(radiance,V.mul(throughput,direct));
+   dir=cosineSample(hit.normal,rng(),rng());
+   origin=V.add(hit.point,V.scale(hit.normal,1e-4));
+   throughput=V.mul(throughput,mat.albedo);
+   specularPath=false;
+  }else if(mat.type==="metal"){
+   const fuzz=mat.fuzz||0;
+   dir=V.norm(V.add(reflect(dir,hit.normal),
+    V.scale(randomInUnitSphere(rng),fuzz)));
+   if(V.dot(dir,hit.normal)<=0)break; /* 被表面吸收 */
+   origin=V.add(hit.point,V.scale(hit.normal,1e-4));
+   throughput=V.mul(throughput,mat.albedo);
+   specularPath=true;
+  }else if(mat.type==="glass"){
+   const ior=mat.ior||1.5;
+   const ratio=hit.frontFace?1/ior:ior;
+   const cosTheta=Math.min(V.dot(V.scale(dir,-1),hit.normal),1);
+   const sinTheta=Math.sqrt(Math.max(0,1-cosTheta*cosTheta));
+   const cannotRefract=ratio*sinTheta>1;
+   if(cannotRefract||schlick(cosTheta,ratio)>rng()){
+    dir=reflect(dir,hit.normal);
+   }else{
+    dir=refract(dir,hit.normal,ratio);
+   }
+   dir=V.norm(dir);
+   origin=V.add(hit.point,V.scale(dir,1e-4));
+   throughput=V.mul(throughput,mat.albedo);
+   specularPath=true;
+  }else break;
+
+  if(useRR&&bounce>=2){
+   const p=clamp(Math.max(throughput[0],throughput[1],throughput[2]),0.05,0.95);
+   if(rng()>p){terminatedByRR=true;break;}
+   throughput=V.scale(throughput,1/p);
+  }
+ }
+ return{radiance,bounces,terminatedByRR};
+}
+
+/* ================= 相機與累積 ================= */
+function createCamera(pos,target,fovDeg,aspect){
+ const fwd=V.norm(V.sub(target,pos));
+ const right=V.norm(V.cross(fwd,[0,1,0]));
+ const up=V.cross(right,fwd);
+ const tanHalf=Math.tan((fovDeg||42)*Math.PI/360);
+ return{pos,fwd,right,up,tanHalf,aspect:aspect||4/3};
+}
+function cameraRay(cam,u,v){ /* u,v ∈ [0,1]，v=0 為畫面頂部 */
+ const x=(2*u-1)*cam.aspect*cam.tanHalf;
+ const y=(1-2*v)*cam.tanHalf;
+ return V.norm(V.add(V.add(cam.fwd,V.scale(cam.right,x)),V.scale(cam.up,y)));
+}
+function createAccumulator(W,H){
+ return{W,H,sum:new Float64Array(W*H*3),spp:0,rays:0};
+}
+function renderChunk(acc,scene,opts){
+ opts=opts||{};
+ const spp=opts.spp!==undefined?opts.spp:1;
+ const rng=opts.rng||Math.random;
+ const cam=opts.camera||createCamera([0.5,0.5,-1.15],[0.5,0.48,0.5],42,acc.W/acc.H);
+ for(let s=0;s<spp;s++){
+  for(let y=0;y<acc.H;y++){
+   for(let x=0;x<acc.W;x++){
+    const u=(x+rng())/acc.W,v=(y+rng())/acc.H;
+    const rd=cameraRay(cam,u,v);
+    const res=tracePath(cam.pos,rd,scene,rng,opts);
+    const i=(y*acc.W+x)*3;
+    acc.sum[i]+=res.radiance[0];
+    acc.sum[i+1]+=res.radiance[1];
+    acc.sum[i+2]+=res.radiance[2];
+    acc.rays++;
+   }
+  }
+  acc.spp++;
+ }
+ return acc;
+}
+function accumulatorMean(acc){
+ const out=new Float64Array(acc.W*acc.H*3);
+ const inv=acc.spp>0?1/acc.spp:0;
+ for(let i=0;i<out.length;i++)out[i]=acc.sum[i]*inv;
+ return out;
+}
+function renderToBuffer(acc,gamma){
+ const mean=accumulatorMean(acc);
+ const data=new Uint8ClampedArray(acc.W*acc.H*4);
+ for(let i=0;i<acc.W*acc.H;i++){
+  const rgb=gammaCorrect([mean[i*3],mean[i*3+1],mean[i*3+2]],gamma);
+  data[i*4]=rgb[0]*255;data[i*4+1]=rgb[1]*255;data[i*4+2]=rgb[2]*255;data[i*4+3]=255;
+ }
+ return data;
+}
+
+/* ================= UI ================= */
+const $=id=>document.getElementById(id);
+const state={playing:true,azimuth:0,elevation:0,dragging:false,lastX:0,lastY:0,
+ acc:null,scene:null,rate:0};
+function readScene(){
+ return createCornellScene({
+  ior:parseFloat($("rngIor").value),
+  fuzz:parseFloat($("rngFuzz").value),
+  lightSize:parseFloat($("rngLightSize").value),
+  lightIntensity:parseFloat($("rngLightI").value)
+ });
+}
+function resetAccumulator(){
+ const scale=parseFloat($("rngScale").value);
+ const W=Math.max(24,Math.round(400*scale)),H=Math.round(W*0.75);
+ state.acc=createAccumulator(W,H);
+ state.scene=readScene();
+}
+function currentCamera(){
+ const az=state.azimuth,el=state.elevation;
+ const dist=1.65;
+ const pos=[0.5+Math.sin(az)*Math.cos(el)*dist,
+            0.5+Math.sin(el)*dist,
+            0.5-Math.cos(az)*Math.cos(el)*dist];
+ return createCamera(pos,[0.5,0.48,0.5],42,state.acc.W/state.acc.H);
+}
+function draw(sppChunk){
+ if(!state.acc)resetAccumulator();
+ const t0=(typeof performance!=="undefined"?performance.now():Date.now());
+ renderChunk(state.acc,state.scene,{
+  spp:sppChunk||1,
+  maxBounces:parseInt($("rngBounces").value,10),
+  russianRoulette:$("chkRR").checked,
+  camera:currentCamera()
+ });
+ const ms=Math.max(0.01,(typeof performance!=="undefined"?performance.now():Date.now())-t0);
+ const raysThis=state.acc.W*state.acc.H*(sppChunk||1);
+ state.rate=state.rate?state.rate*0.8+(raysThis/(ms/1000))*0.2:raysThis/(ms/1000);
+
+ const canvas=$("view");
+ let ctx=null;try{ctx=canvas.getContext("2d");}catch(e){ctx=null;}
+ if(ctx&&typeof ImageData!=="undefined"){
+  const off=document.createElement("canvas");
+  off.width=state.acc.W;off.height=state.acc.H;
+  let octx=null;try{octx=off.getContext("2d");}catch(e){octx=null;}
+  if(octx){
+   octx.putImageData(new ImageData(
+    renderToBuffer(state.acc,parseFloat($("rngGamma").value)),
+    state.acc.W,state.acc.H),0,0);
+   ctx.imageSmoothingEnabled=true;
+   ctx.clearRect(0,0,canvas.width,canvas.height);
+   ctx.drawImage(off,0,0,canvas.width,canvas.height);
+  }
+ }
+ $("stSpp").textContent=state.acc.spp;
+ $("stRays").textContent=state.acc.rays.toLocaleString();
+ $("stRate").textContent=Math.round(state.rate).toLocaleString();
+ $("stRes").textContent=state.acc.W+"×"+state.acc.H;
+ $("status").textContent="累積中：SPP 越高雜訊越少。最大彈跳 "+
+  $("rngBounces").value+" 次，俄羅斯輪盤"+($("chkRR").checked?"開啟":"關閉")+"。";
+ return state.acc;
+}
+function syncLabels(){
+ $("vScale").textContent="（"+$("rngScale").value+"×）";
+ $("vBounces").textContent="（"+$("rngBounces").value+" 次）";
+ $("vIor").textContent="（"+$("rngIor").value+"）";
+ $("vFuzz").textContent="（"+$("rngFuzz").value+"）";
+ $("vLightSize").textContent="（"+$("rngLightSize").value+"）";
+ $("vLightI").textContent="（"+$("rngLightI").value+"）";
+ $("vGamma").textContent="（γ="+$("rngGamma").value+"）";
+}
+function loop(){
+ draw(1);
+ if(state.playing&&typeof requestAnimationFrame!=="undefined")
+  requestAnimationFrame(loop);
+}
+function init(){
+ syncLabels();
+ resetAccumulator();
+ ["rngScale","rngIor","rngFuzz","rngLightSize","rngLightI"].forEach(id=>
+  $(id).addEventListener("input",()=>{syncLabels();resetAccumulator();if(!state.playing)draw(1);}));
+ ["rngBounces","chkRR"].forEach(id=>
+  $(id).addEventListener("change",()=>{syncLabels();resetAccumulator();if(!state.playing)draw(1);}));
+ $("rngGamma").addEventListener("input",()=>{syncLabels();if(!state.playing)draw(0);});
+ $("btnReset").addEventListener("click",()=>{resetAccumulator();draw(1);});
+ $("btnPause").addEventListener("click",()=>{
+  state.playing=!state.playing;
+  $("btnPause").textContent=state.playing?"暫停":"播放";
+  if(state.playing&&typeof requestAnimationFrame!=="undefined")requestAnimationFrame(loop);
+ });
+ const canvas=$("view");
+ canvas.addEventListener("pointerdown",e=>{
+  state.dragging=true;state.lastX=e.clientX;state.lastY=e.clientY;
+ });
+ canvas.addEventListener("pointermove",e=>{
+  if(!state.dragging)return;
+  state.azimuth=clamp(state.azimuth-(e.clientX-state.lastX)*0.004,-0.6,0.6);
+  state.elevation=clamp(state.elevation+(e.clientY-state.lastY)*0.004,-0.35,0.35);
+  state.lastX=e.clientX;state.lastY=e.clientY;
+  resetAccumulator();
+  if(!state.playing)draw(1);
+ });
+ ["pointerup","pointerleave","pointercancel"].forEach(ev=>
+  canvas.addEventListener(ev,()=>{state.dragging=false;}));
+ draw(1);
+ if(typeof requestAnimationFrame!=="undefined")requestAnimationFrame(loop);
+}
+init(); /* script 位於 body 結尾，DOM 已解析完成 */
+
+window.__app={
+ V,clamp,mulberry32,reflect,refract,schlick,cosineSample,randomInUnitSphere,
+ gammaCorrect,intersectSphere,intersectPlane,intersectQuad,intersectAABB,
+ intersectScene,createCornellScene,createTrivialScene,sampleLightDirect,
+ tracePath,createCamera,cameraRay,createAccumulator,renderChunk,
+ accumulatorMean,renderToBuffer,state,draw,resetAccumulator
+};
+</script>
+</body>
+</html>
